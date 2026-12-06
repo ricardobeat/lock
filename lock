@@ -1,0 +1,43 @@
+#!/bin/sh
+# lock [-t secs] [-f] [-n name] cmd...  run cmd alone, in arrival order, among `lock`s of one name
+# lock list [-n name]                   (or -l) every lock: who holds it, who waits, for how long
+# -t: give up waiting after secs (default 300, 0 = never) and exit 75, or with -f run cmd anyway.
+# Each lock takes a numbered ticket in ~/.cache/lock/queues/<name> and execs cmd once every ticket ahead
+# is gone. A ticket is live while its pid runs with the start time it records, so a killed cmd
+# frees the lock, and daemons it leaves don't hold it. Nested locks of a held name run at once.
+t=300 f=0 n=machine l=0 N=
+[ "${1:-}" = list ] && { l=1; shift; }
+while getopts t:fn:l o; do case $o in t) t=$OPTARG;; f) f=1;; n) n=$OPTARG N=1;; l) l=1;; *) exit 64;; esac; done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || [ $l = 1 ] || { sed -n 2,3p "$0" >&2; exit 64; }
+warn() { echo "lock: $*" >&2; }   # the lock never stops cmd: any trouble with it runs cmd unlocked
+case $t in ''|*[!0-9]*) warn "-t wants whole seconds, using 300"; t=300;; esac
+case $n in ''|.*|*[!A-Za-z0-9._-]*) n=_$(printf %s "$n" | tr -c 'A-Za-z0-9._-' _); warn "using name $n";; esac
+export LC_ALL=C; q=${XDG_CACHE_HOME:-$HOME/.cache}/lock/queues; d=$q/$n
+[ $l = 1 ] || mkdir -p "$d" 2>/dev/null || { warn "cannot use $d, running unlocked"; exec "$@"; }
+born() { ps -o lstart= -p "$1" 2>/dev/null; }
+live() { kill -0 "${1##*.}" 2>/dev/null && [ "$(born "${1##*.}")" = "$(head -n 1 "$1" 2>/dev/null)" ] || { rm -f "$1"; false; }; }
+ahead() { for x in "$d"/[0-9]*; do [ "$x" = "${1:-}" ] && break; [ -e "$x" ] && live "$x" && echo "$x"; done; }
+if [ $l = 1 ]; then for d in "$q"/*/; do d=${d%/}; [ -z "$N" ] || [ "${d##*/}" = "$n" ] || continue; r=holds
+  ahead | while read -r x; do printf '%-12s %-5s %6s %10s  %s\n' "${d##*/}" $r "${x##*.}" \
+    "$(ps -o etime= -p "${x##*.}" | tr -d ' ')" "$(sed -n 2p "$x")"; r=waits; done; done | grep . || echo "nothing locked"
+  exit 0; fi
+p=$$; while [ "${p:-1}" -gt 1 ]; do        # a lock of this name held by us or an ancestor: just run
+  case " $LOCK_HELD " in *" $n:$p "*) exec "$@";; esac; p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' '); done
+i=0; until mkdir "$d/.mutex" 2>/dev/null; do i=$((i + 1)); [ $i = 50 ] && rmdir "$d/.mutex" 2>/dev/null
+  [ $i -lt 100 ] || { warn "cannot take a ticket in $d, running unlocked"; exec "$@"; }; sleep 0.1; done
+s=$(cat "$d/.seq" 2>/dev/null); case $s in ''|*[!0-9]*) s=0;; esac; s=$((s + 1))
+me=$d/$(printf %012d $s).$$
+{ echo $s > "$d/.seq" && printf '%s\n%s\n' "$(born $$)" "$*" > "$me"; } 2>/dev/null
+rmdir "$d/.mutex" 2>/dev/null; [ -s "$me" ] || { warn "cannot write a ticket in $d, running unlocked"; exec "$@"; }
+trap 'rm -f "$me"' EXIT; trap 'exit 130' INT HUP TERM
+t0=$(date +%s 2>/dev/null || echo 0)
+w=$(ahead "$me"); q=0; [ -z "$w" ] || q=$(echo "$w" | wc -l | tr -d ' '); h=$(echo "$w" | head -n 1)
+warn "$q processes in the queue${h:+, held by ${h##*.} $(sed -n 2p "$h" 2>/dev/null)}"
+while w=$(ahead "$me") && [ -n "$w" ]; do
+  if [ $t -gt 0 ] && [ $(($(date +%s 2>/dev/null || echo 0) - t0)) -ge $t ]; then
+    [ $f = 1 ] || { echo "lock: $n still busy after ${t}s: not running $1" >&2; exit 75; }
+    echo "lock: $n still busy after ${t}s: running $1 anyway" >&2; rm -f "$me"; break; fi
+  sleep 0.5
+done
+trap - EXIT INT HUP TERM; export LOCK_HELD="$LOCK_HELD $n:$$"; exec "$@"
